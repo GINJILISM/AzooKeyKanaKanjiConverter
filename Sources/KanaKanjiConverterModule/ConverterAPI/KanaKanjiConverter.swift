@@ -945,6 +945,60 @@ public final class KanaKanjiConverter {
         candidate.parseTemplate()
     }
 
+    /// Actual EOS graph paths, not necessarily all bundled dictionary rows:
+    /// classic lattice also contains generated number/symbol entries.
+    /// Scores and node identities unchanged; no new lattice or cache.
+    private func captureExactLatticePaths(_ candidates: [Candidate], input: ComposingText, limit: Int) -> [Candidate] {
+        let ruby = input.convertTarget.toKatakana()
+        let rubyCount = ruby.count, inputCount = input.input.count
+        var rows: [Candidate] = []
+        rows.reserveCapacity(limit)
+        // Deterministic tie order. Top12 is a prefix of top24 given the same
+        // scored lattice, preserving best actual path of each exact surface.
+        func precedes(_ lhs: Candidate, _ rhs: Candidate) -> Bool {
+            if lhs.value != rhs.value { return lhs.value > rhs.value }
+            if lhs.text != rhs.text { return lhs.text < rhs.text }
+            if lhs.data.count != rhs.data.count { return lhs.data.count < rhs.data.count }
+            for (a,b) in zip(lhs.data,rhs.data) {
+                if a.word != b.word { return a.word < b.word }
+                if a.ruby != b.ruby { return a.ruby < b.ruby }
+                if a.lcid != b.lcid { return a.lcid < b.lcid }
+                if a.rcid != b.rcid { return a.rcid < b.rcid }
+                if a.mid != b.mid { return a.mid < b.mid }
+                if a.value() != b.value() { return a.value() > b.value() }
+                if a.adjust != b.adjust { return a.adjust > b.adjust }
+            }
+            return false
+        }
+        for candidate in candidates {
+            guard !Task.isCancelled else { return [] }
+            guard candidate.value.isFinite, candidate.isLearningTarget, candidate.inputable,
+                  candidate.actions.isEmpty, candidate.rubyCount == rubyCount,
+                  (1...64).contains(candidate.data.count),
+                  candidate.composingCount == .inputCount(inputCount) ||
+                    candidate.composingCount == .surfaceCount(rubyCount) else { continue }
+            if rows.count == limit, let last = rows.last, !precedes(candidate,last) {continue}
+            guard candidate.text.count<=256, !candidate.text.contains("<date"),
+                  !candidate.text.contains("<random"), self.getAppropriateActions(candidate).isEmpty,
+                  candidate.data.allSatisfy({ n in
+                      n.metadata.isEmpty && n.adjust>=0 && n.value().isFinite &&
+                      !n.word.isEmpty && !n.ruby.isEmpty &&
+                      !(n.lcid==CIDData.固有名詞.cid && n.rcid==CIDData.固有名詞.cid &&
+                        n.word.toKatakana()==n.ruby)
+                  }),
+                  candidate.data.map(\.ruby).joined()==ruby,
+                  candidate.data.map(\.word).joined()==candidate.text else{continue}
+            if let i=rows.firstIndex(where:{$0.text==candidate.text}) {
+                guard precedes(candidate,rows[i]) else{continue}
+                rows.remove(at:i)
+            }
+            let i=rows.firstIndex(where:{precedes(candidate,$0)}) ?? rows.endIndex
+            rows.insert(candidate,at:i)
+            if rows.count>limit{rows.removeLast()}
+        }
+        return rows
+    }
+
     /// ラティスを処理し変換候補の形にまとめる関数
     /// - Parameters:
     ///   - inputData: 変換対象のInputData。
@@ -978,13 +1032,29 @@ public final class KanaKanjiConverter {
         var bestCandidateDataForPrediction: CandidateData?
         // 文章全体を変換した場合の候補上位5件を作る（不要なときはlazyで中間配列を避ける）
         let wholeSentenceUniqueCandidates: [Candidate]
-        if options.requireJapanesePrediction.isEnabled {
+        let captureLimit = !options.zenzaiMode.enabled &&
+            (options.experimentalExactLatticePathLimit == 12 || options.experimentalExactLatticePathLimit == 24) &&
+            (1...64).contains(inputData.convertTarget.count) && inputData.input.count <= 256 &&
+            inputData.isAtEndIndex && !inputData.convertTarget.contains(where: {$0.isASCII && $0.isLetter})
+            ? options.experimentalExactLatticePathLimit : 0
+        var exactPaths: [Candidate] = []
+        var captureMilliseconds = 0.0
+        if options.requireJapanesePrediction.isEnabled || captureLimit > 0 {
+            // Score once. Prediction-off capture alone uses an eager
+            // temporary array in place of the original lazy map.
             let clauseResultCandidates = clauseResult.map { self.converter.processClauseCandidate($0) }
-            let candidatePairs = zip(clauseResult, clauseResultCandidates)
-            let prefixPairs = prefixText.map { text in candidatePairs.filter { $0.1.text.hasPrefix(text) } } ?? []
-            bestCandidateDataForPrediction = prefixPairs.isEmpty
-                ? candidatePairs.max {$0.1.value < $1.1.value}!.0
-                : prefixPairs.max {$0.1.value < $1.1.value}!.0
+            if options.requireJapanesePrediction.isEnabled {
+                let candidatePairs = zip(clauseResult, clauseResultCandidates)
+                let prefixPairs = prefixText.map { text in candidatePairs.filter { $0.1.text.hasPrefix(text) } } ?? []
+                bestCandidateDataForPrediction = prefixPairs.isEmpty
+                    ? candidatePairs.max {$0.1.value < $1.1.value}!.0
+                    : prefixPairs.max {$0.1.value < $1.1.value}!.0
+            }
+            if captureLimit > 0 {
+                let start = ProcessInfo.processInfo.systemUptime
+                exactPaths = self.captureExactLatticePaths(clauseResultCandidates,input:inputData,limit:captureLimit)
+                captureMilliseconds = (ProcessInfo.processInfo.systemUptime-start)*1000
+            }
             wholeSentenceUniqueCandidates = self.getUniqueCandidate(clauseResultCandidates)
         } else {
             wholeSentenceUniqueCandidates = self.getUniqueCandidate(clauseResult.lazy.map { self.converter.processClauseCandidate($0) })
@@ -1018,9 +1088,9 @@ public final class KanaKanjiConverter {
                 matchingPrefix: prefixText
             )
             if options.zenzaiMode.enabled {
-                return ConversionResult(mainResults: consume merged, predictionResults: [], englishPredictionResults: [], firstClauseResults: [])
+                return ConversionResult(mainResults: consume merged, predictionResults: [], englishPredictionResults: [], firstClauseResults: [], exactLatticePaths: exactPaths, exactLatticeCaptureMilliseconds: captureMilliseconds)
             } else {
-                return ConversionResult(mainResults: (consume merged).sorted(by: {$0.value > $1.value}), predictionResults: [], englishPredictionResults: [], firstClauseResults: [])
+                return ConversionResult(mainResults: (consume merged).sorted(by: {$0.value > $1.value}), predictionResults: [], englishPredictionResults: [], firstClauseResults: [], exactLatticePaths: exactPaths, exactLatticeCaptureMilliseconds: captureMilliseconds)
             }
         }
         // モデル重みを統合
@@ -1216,7 +1286,7 @@ public final class KanaKanjiConverter {
             item.withActions(self.getAppropriateActions(item))
             item.parseTemplate()
         }
-        return ConversionResult(mainResults: result, predictionResults: predictionResults, englishPredictionResults: englishPredictionResults, firstClauseResults: firstClauseResults)
+        return ConversionResult(mainResults: result, predictionResults: predictionResults, englishPredictionResults: englishPredictionResults, firstClauseResults: firstClauseResults, exactLatticePaths: exactPaths, exactLatticeCaptureMilliseconds: captureMilliseconds)
     }
 
     /// 入力からラティスを構築する関数。状況に応じて呼ぶ関数を分ける。

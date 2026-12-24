@@ -80,6 +80,9 @@ public struct ConvertRequestOptions: Sendable {
     }
 
     public var N_best: Int
+    /// Research-only capture of 12 or 24 exact surfaces; default 0.
+    /// Does not modify N_best or ordinary candidate processing.
+    public var experimentalExactLatticePathLimit: Int = 0
     public var requireJapanesePrediction: PredictionMode
     public var requireEnglishPrediction: PredictionMode
     public var keyboardLanguage: KeyboardLanguage

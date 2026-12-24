@@ -7,4 +7,8 @@ public struct ConversionResult: Sendable {
     public var englishPredictionResults: [Candidate] = []
     /// 変換候補のうち最初の文節を変換したもの
     public var firstClauseResults: [Candidate]
+    /// Opt-in shadow-only exact whole paths from this same classic lattice.
+    /// Separate from ordinary results; no learning or commit authority.
+    public var exactLatticePaths: [Candidate] = []
+    public var exactLatticeCaptureMilliseconds: Double = 0
 }
